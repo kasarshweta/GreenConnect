@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import axios from "axios";
 import "./App.css";
+import AuthPage from "./AuthPage";
 
 const API_BASE = "http://127.0.0.1:8000";
 
@@ -8,28 +9,50 @@ function App() {
   const [users, setUsers] = useState([]);
   const [resources, setResources] = useState([]);
   const [requests, setRequests] = useState([]);
+  const [activities, setActivities] = useState([]);
+  const [activityRequests, setActivityRequests] = useState([]);
   const [activeTab, setActiveTab] = useState("resources");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
-  // Form state for posting a new resource
+  const [user, setUser] = useState(() => {
+    const saved = localStorage.getItem("gc_user");
+    return saved ? JSON.parse(saved) : null;
+  });
+
+  // Resource form state
   const [farmerId, setFarmerId] = useState("");
   const [cropName, setCropName] = useState("");
   const [quantityKg, setQuantityKg] = useState("");
-
-  // Selection state for NGO claiming a resource
   const [selectedNgoId, setSelectedNgoId] = useState("");
+
+  // Activity form state
+  const [actTitle, setActTitle] = useState("");
+  const [actDesc, setActDesc] = useState("");
+  const [actLocation, setActLocation] = useState("");
+  const [actDate, setActDate] = useState("");
+
+  const handleLogout = () => {
+    localStorage.removeItem("gc_token");
+    localStorage.removeItem("gc_user");
+    setUser(null);
+  };
 
   const fetchData = async () => {
     try {
-      const [usersRes, resourcesRes, requestsRes] = await Promise.all([
-        axios.get(`${API_BASE}/users`),
-        axios.get(`${API_BASE}/resources`),
-        axios.get(`${API_BASE}/requests`),
-      ]);
+      const [usersRes, resourcesRes, requestsRes, actsRes, actReqsRes] =
+        await Promise.all([
+          axios.get(`${API_BASE}/users`),
+          axios.get(`${API_BASE}/resources`),
+          axios.get(`${API_BASE}/requests`),
+          axios.get(`${API_BASE}/activities`),
+          axios.get(`${API_BASE}/activity-requests`),
+        ]);
       setUsers(usersRes.data);
       setResources(resourcesRes.data);
       setRequests(requestsRes.data);
+      setActivities(actsRes.data);
+      setActivityRequests(actReqsRes.data);
 
       const firstFarmer = usersRes.data.find((u) => u.role === "farmer");
       const firstNgo = usersRes.data.find((u) => u.role === "ngo");
@@ -37,13 +60,21 @@ function App() {
       if (firstNgo && !selectedNgoId) setSelectedNgoId(firstNgo.id);
       setError("");
     } catch (err) {
-      setError("Could not connect to FastAPI backend at http://127.0.0.1:8000. Make sure uvicorn is running.");
+      setError(
+        "Could not connect to FastAPI backend at http://127.0.0.1:8000. Make sure uvicorn is running."
+      );
     }
   };
 
   useEffect(() => {
-    fetchData();
-  }, []);
+    if (user) {
+      fetchData();
+    }
+  }, [user]);
+
+  if (!user) {
+    return <AuthPage onAuthSuccess={(u) => setUser(u)} />;
+  }
 
   const showToast = (msg) => {
     setMessage(msg);
@@ -63,7 +94,6 @@ function App() {
   const handleAddResource = async (e) => {
     e.preventDefault();
     if (!farmerId || !cropName || !quantityKg) return;
-
     try {
       await axios.post(`${API_BASE}/resources`, {
         farmer_id: Number(farmerId),
@@ -80,13 +110,14 @@ function App() {
   };
 
   const handleClaim = async (resourceId) => {
-    const ngo = users.find((u) => u.id === Number(selectedNgoId)) || users.find((u) => u.role === "ngo");
+    const ngo =
+      users.find((u) => u.id === Number(selectedNgoId)) ||
+      users.find((u) => u.role === "ngo");
     const volunteer = users.find((u) => u.role === "volunteer");
     if (!ngo) {
       setError("No NGO user found. Click 'Seed Sample Data' first.");
       return;
     }
-
     try {
       await axios.post(`${API_BASE}/requests`, {
         resource_id: resourceId,
@@ -110,11 +141,73 @@ function App() {
     }
   };
 
+  // -------------------- Activity Handlers --------------------
+  const handleAddActivity = async (e) => {
+    e.preventDefault();
+    if (!actTitle || !actDesc || !actLocation || !actDate) return;
+    try {
+      await axios.post(`${API_BASE}/activities`, {
+        title: actTitle,
+        description: actDesc,
+        location: actLocation,
+        activity_date: actDate,
+        created_by: user.id,
+      });
+      setActTitle("");
+      setActDesc("");
+      setActLocation("");
+      setActDate("");
+      showToast("Activity created successfully!");
+      fetchData();
+    } catch (err) {
+      setError("Failed to create activity.");
+    }
+  };
+
+  const handleDeleteActivity = async (activityId) => {
+    try {
+      await axios.delete(`${API_BASE}/activities/${activityId}`);
+      showToast("Activity deleted!");
+      fetchData();
+    } catch (err) {
+      setError("Failed to delete activity.");
+    }
+  };
+
+  const handleJoinActivity = async (activityId) => {
+    try {
+      await axios.post(`${API_BASE}/activities/${activityId}/join`, {
+        volunteer_id: user.id,
+      });
+      showToast("Join request sent!");
+      fetchData();
+    } catch (err) {
+      setError(
+        err.response?.data?.detail || "Failed to send join request."
+      );
+    }
+  };
+
+  const handleActivityRequestStatus = async (requestId, status) => {
+    try {
+      await axios.put(`${API_BASE}/activity-requests/${requestId}/status`, {
+        status,
+      });
+      showToast(`Volunteer request ${status}!`);
+      fetchData();
+    } catch (err) {
+      setError("Failed to update volunteer request status.");
+    }
+  };
+
   const farmers = users.filter((u) => u.role === "farmer");
   const ngos = users.filter((u) => u.role === "ngo");
   const availableCount = resources.filter((r) => r.status === "available").length;
   const pendingCount = requests.filter((r) => r.status === "pending").length;
-  const totalKg = resources.reduce((sum, r) => sum + Number(r.quantity_kg || 0), 0);
+  const totalKg = resources.reduce(
+    (sum, r) => sum + Number(r.quantity_kg || 0),
+    0
+  );
 
   const getUserName = (id) => {
     const found = users.find((u) => u.id === id);
@@ -126,18 +219,34 @@ function App() {
     return found ? found.crop_name : `#${id}`;
   };
 
+  const getActivityTitle = (id) => {
+    const found = activities.find((a) => a.id === id);
+    return found ? found.title : `#${id}`;
+  };
+
   return (
     <div className="container">
       <header className="header">
         <div>
           <h1>GreenConnect</h1>
-          <p>Connecting Farmers, NGOs &amp; Volunteers for Surplus Food Redistribution</p>
+          <p>
+            Connecting Farmers, NGOs &amp; Volunteers for Resource Sharing &amp;
+            Coordination
+          </p>
         </div>
-        {users.length === 0 && (
-          <button className="btn btn-secondary" onClick={handleSeed}>
-            Seed Sample Data
+        <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
+          <span>
+            <strong>{user.name}</strong> ({user.role})
+          </span>
+          {users.length === 0 && (
+            <button className="btn btn-secondary" onClick={handleSeed}>
+              Seed Sample Data
+            </button>
+          )}
+          <button className="btn btn-secondary" onClick={handleLogout}>
+            Logout
           </button>
-        )}
+        </div>
       </header>
 
       {error && <div className="alert alert-error">{error}</div>}
@@ -153,8 +262,8 @@ function App() {
           <span className="stat-value">{availableCount}</span>
         </div>
         <div className="stat-card">
-          <span className="stat-label">Pending Requests</span>
-          <span className="stat-value">{pendingCount}</span>
+          <span className="stat-label">Activities</span>
+          <span className="stat-value">{activities.length}</span>
         </div>
         <div className="stat-card">
           <span className="stat-label">Total Surplus (kg)</span>
@@ -170,10 +279,16 @@ function App() {
           Resources
         </button>
         <button
+          className={activeTab === "activities" ? "tab active" : "tab"}
+          onClick={() => setActiveTab("activities")}
+        >
+          Activities
+        </button>
+        <button
           className={activeTab === "requests" ? "tab active" : "tab"}
           onClick={() => setActiveTab("requests")}
         >
-          Requests
+          Requests ({pendingCount})
         </button>
         <button
           className={activeTab === "users" ? "tab active" : "tab"}
@@ -282,6 +397,163 @@ function App() {
         </>
       )}
 
+      {activeTab === "activities" && (
+        <>
+          <section className="card">
+            <h2>Create Community Activity</h2>
+            <form className="form-row" onSubmit={handleAddActivity}>
+              <input
+                type="text"
+                placeholder="Activity Title (e.g., Harvest Help)"
+                value={actTitle}
+                onChange={(e) => setActTitle(e.target.value)}
+                required
+              />
+              <input
+                type="text"
+                placeholder="Description"
+                value={actDesc}
+                onChange={(e) => setActDesc(e.target.value)}
+                required
+              />
+              <input
+                type="text"
+                placeholder="Location"
+                value={actLocation}
+                onChange={(e) => setActLocation(e.target.value)}
+                required
+              />
+              <input
+                type="date"
+                value={actDate}
+                onChange={(e) => setActDate(e.target.value)}
+                required
+              />
+              <button type="submit" className="btn btn-primary">
+                Create Activity
+              </button>
+            </form>
+          </section>
+
+          <section className="card">
+            <h2>Community Activities</h2>
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Title</th>
+                  <th>Description</th>
+                  <th>Location</th>
+                  <th>Date</th>
+                  <th>Posted By</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activities.length === 0 ? (
+                  <tr>
+                    <td colSpan="7" style={{ textAlign: "center" }}>
+                      No activities yet. Create one above!
+                    </td>
+                  </tr>
+                ) : (
+                  activities.map((act) => (
+                    <tr key={act.id}>
+                      <td>{act.id}</td>
+                      <td>{act.title}</td>
+                      <td>{act.description}</td>
+                      <td>{act.location}</td>
+                      <td>{act.activity_date}</td>
+                      <td>{getUserName(act.created_by)}</td>
+                      <td style={{ display: "flex", gap: "0.4rem" }}>
+                        <button
+                          className="btn btn-small"
+                          onClick={() => handleJoinActivity(act.id)}
+                        >
+                          Join
+                        </button>
+                        {(act.created_by === user.id ||
+                          user.role === "admin") && (
+                          <button
+                            className="btn btn-small"
+                            style={{ background: "#c62828", color: "#fff" }}
+                            onClick={() => handleDeleteActivity(act.id)}
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </section>
+
+          <section className="card">
+            <h2>Volunteer Join Requests</h2>
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Activity</th>
+                  <th>Volunteer</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activityRequests.length === 0 ? (
+                  <tr>
+                    <td colSpan="5" style={{ textAlign: "center" }}>
+                      No volunteer requests yet.
+                    </td>
+                  </tr>
+                ) : (
+                  activityRequests.map((req) => (
+                    <tr key={req.id}>
+                      <td>{req.id}</td>
+                      <td>{getActivityTitle(req.activity_id)}</td>
+                      <td>{getUserName(req.volunteer_id)}</td>
+                      <td>
+                        <span className={`badge badge-${req.status}`}>
+                          {req.status}
+                        </span>
+                      </td>
+                      <td style={{ display: "flex", gap: "0.4rem" }}>
+                        {req.status === "pending" ? (
+                          <>
+                            <button
+                              className="btn btn-small"
+                              onClick={() =>
+                                handleActivityRequestStatus(req.id, "accepted")
+                              }
+                            >
+                              Accept
+                            </button>
+                            <button
+                              className="btn btn-small"
+                              style={{ background: "#c62828", color: "#fff" }}
+                              onClick={() =>
+                                handleActivityRequestStatus(req.id, "rejected")
+                              }
+                            >
+                              Reject
+                            </button>
+                          </>
+                        ) : (
+                          <span className="muted">{req.status}</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </section>
+        </>
+      )}
+
       {activeTab === "requests" && (
         <section className="card">
           <h2>NGO Pickup Requests</h2>
@@ -302,7 +574,11 @@ function App() {
                   <td>{req.id}</td>
                   <td>{getCropName(req.resource_id)}</td>
                   <td>{getUserName(req.ngo_id)}</td>
-                  <td>{req.volunteer_id ? getUserName(req.volunteer_id) : "Unassigned"}</td>
+                  <td>
+                    {req.volunteer_id
+                      ? getUserName(req.volunteer_id)
+                      : "Unassigned"}
+                  </td>
                   <td>
                     <span className={`badge badge-${req.status}`}>
                       {req.status}

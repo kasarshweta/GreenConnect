@@ -17,6 +17,13 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker, Session
 
+from auth import (
+    hash_password,
+    verify_password,
+    create_access_token,
+    get_current_user_payload,
+)
+
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -40,7 +47,9 @@ class User(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, nullable=False)
-    role = Column(String, nullable=False)  # farmer | ngo | volunteer
+    email = Column(String, unique=True, index=True, nullable=True)
+    password_hash = Column(String, nullable=True)
+    role = Column(String, nullable=False)  # farmer | ngo | volunteer | admin
     location = Column(String, nullable=False)
     contact = Column(String, nullable=False)
 
@@ -68,12 +77,50 @@ class Request(Base):
     ngo_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     volunteer_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     status = Column(String, default="pending")  # pending | completed
+    
+class Activity(Base):
+    __tablename__ = "activities"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, nullable=False)
+    description = Column(String, nullable=False)
+    location = Column(String, nullable=False)
+    activity_date = Column(String, nullable=False)  # e.g., 2026-12-28
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    status = Column(String, default="open")  # open | completed
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ActivityRequest(Base):
+    __tablename__ = "activity_requests"
+
+    id = Column(Integer, primary_key=True, index=True)
+    activity_id = Column(Integer, ForeignKey("activities.id"), nullable=False)
+    volunteer_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    status = Column(String, default="pending")  # pending | accepted | rejected
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 Base.metadata.create_all(bind=engine)
 
 
+
+
 # -------------------- Pydantic Schemas --------------------
+class RegisterRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+    role: str  # farmer | ngo | volunteer | admin
+    location: str
+    contact: str
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
 class UserCreate(BaseModel):
     name: str
     role: str
@@ -91,6 +138,29 @@ class RequestCreate(BaseModel):
     resource_id: int
     ngo_id: int
     volunteer_id: Optional[int] = None
+    
+class ActivityCreate(BaseModel):
+    title: str
+    description: str
+    location: str
+    activity_date: str
+    created_by: int
+
+
+class ActivityUpdate(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    location: Optional[str] = None
+    activity_date: Optional[str] = None
+    status: Optional[str] = None
+
+
+class ActivityJoinRequest(BaseModel):
+    volunteer_id: int
+
+
+class ActivityRequestStatusUpdate(BaseModel):
+    status: str  # accepted | rejected
 
 
 # -------------------- App & CORS --------------------
@@ -113,7 +183,7 @@ def get_db():
         db.close()
 
 
-# -------------------- Endpoints --------------------
+# -------------------- Root & Seed --------------------
 @app.get("/")
 def root():
     return {"message": "GreenConnect API is running"}
@@ -144,6 +214,68 @@ def seed_data(db: Session = Depends(get_db)):
     return {"message": "Sample data seeded successfully"}
 
 
+# -------------------- Auth Endpoints --------------------
+@app.post("/auth/register")
+def register_user(data: RegisterRequest, db: Session = Depends(get_db)):
+    existing = db.query(User).filter(User.email == data.email).first()
+    if existing:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    new_user = User(
+        name=data.name,
+        email=data.email,
+        password_hash=hash_password(data.password),
+        role=data.role.lower(),
+        location=data.location,
+        contact=data.contact,
+    )
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+    token = create_access_token(
+        {"sub": str(new_user.id), "role": new_user.role, "name": new_user.name}
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": new_user.id,
+            "name": new_user.name,
+            "role": new_user.role,
+            "email": new_user.email,
+        },
+    }
+
+
+@app.post("/auth/login")
+def login_user(data: LoginRequest, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.email == data.email).first()
+    if not user or not user.password_hash or not verify_password(data.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    token = create_access_token(
+        {"sub": str(user.id), "role": user.role, "name": user.name}
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": user.id,
+            "name": user.name,
+            "role": user.role,
+            "email": user.email,
+        },
+    }
+
+
+@app.get("/auth/me")
+def get_me(payload: dict = Depends(get_current_user_payload)):
+    return {
+        "user_id": payload["sub"],
+        "role": payload["role"],
+        "name": payload["name"],
+    }
+
+
+# -------------------- Core Endpoints --------------------
 @app.get("/users")
 def list_users(db: Session = Depends(get_db)):
     return db.query(User).all()
@@ -202,3 +334,89 @@ def complete_request(request_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(db_req)
     return db_req
+
+
+# -------------------- Activity Management (CRUD) --------------------
+@app.get("/activities")
+def list_activities(db: Session = Depends(get_db)):
+    return db.query(Activity).order_by(Activity.id.desc()).all()
+
+
+@app.post("/activities")
+def create_activity(data: ActivityCreate, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.id == data.created_by).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Creator user not found")
+    activity = Activity(**data.dict())
+    db.add(activity)
+    db.commit()
+    db.refresh(activity)
+    return activity
+
+
+@app.put("/activities/{activity_id}")
+def update_activity(activity_id: int, data: ActivityUpdate, db: Session = Depends(get_db)):
+    activity = db.query(Activity).filter(Activity.id == activity_id).first()
+    if not activity:
+        raise HTTPException(status_code=404, detail="Activity not found")
+    for key, value in data.dict(exclude_unset=True).items():
+        setattr(activity, key, value)
+    db.commit()
+    db.refresh(activity)
+    return activity
+
+
+@app.delete("/activities/{activity_id}")
+def delete_activity(activity_id: int, db: Session = Depends(get_db)):
+    activity = db.query(Activity).filter(Activity.id == activity_id).first()
+    if not activity:
+        raise HTTPException(status_code=404, detail="Activity not found")
+    db.query(ActivityRequest).filter(ActivityRequest.activity_id == activity_id).delete()
+    db.delete(activity)
+    db.commit()
+    return {"message": "Activity deleted"}
+
+
+# -------------------- Volunteer Join & Accept/Reject --------------------
+@app.get("/activity-requests")
+def list_activity_requests(db: Session = Depends(get_db)):
+    return db.query(ActivityRequest).order_by(ActivityRequest.id.desc()).all()
+
+
+@app.post("/activities/{activity_id}/join")
+def join_activity(activity_id: int, data: ActivityJoinRequest, db: Session = Depends(get_db)):
+    activity = db.query(Activity).filter(Activity.id == activity_id).first()
+    if not activity:
+        raise HTTPException(status_code=404, detail="Activity not found")
+
+    existing = (
+        db.query(ActivityRequest)
+        .filter(
+            ActivityRequest.activity_id == activity_id,
+            ActivityRequest.volunteer_id == data.volunteer_id,
+        )
+        .first()
+    )
+    if existing:
+        raise HTTPException(status_code=400, detail="Already requested to join this activity")
+
+    join_req = ActivityRequest(activity_id=activity_id, volunteer_id=data.volunteer_id)
+    db.add(join_req)
+    db.commit()
+    db.refresh(join_req)
+    return join_req
+
+
+@app.put("/activity-requests/{request_id}/status")
+def update_activity_request_status(
+    request_id: int, data: ActivityRequestStatusUpdate, db: Session = Depends(get_db)
+):
+    if data.status not in ["accepted", "rejected"]:
+        raise HTTPException(status_code=400, detail="Status must be 'accepted' or 'rejected'")
+    join_req = db.query(ActivityRequest).filter(ActivityRequest.id == request_id).first()
+    if not join_req:
+        raise HTTPException(status_code=404, detail="Activity request not found")
+    join_req.status = data.status
+    db.commit()
+    db.refresh(join_req)
+    return join_req
