@@ -101,6 +101,15 @@ class ActivityRequest(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class Notification(Base):
+    __tablename__ = "notifications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    message = Column(String, nullable=False)
+    is_read = Column(Integer, default=0)  # 0 = unread, 1 = read
+    created_at = Column(DateTime, default=datetime.utcnow)
+
 Base.metadata.create_all(bind=engine)
 
 
@@ -181,6 +190,11 @@ def get_db():
         yield db
     finally:
         db.close()
+        
+def create_notification(db: Session, user_id: int, message: str):
+    notif = Notification(user_id=user_id, message=message)
+    db.add(notif)
+    db.commit()
 
 
 # -------------------- Root & Seed --------------------
@@ -322,6 +336,14 @@ def create_request(req: RequestCreate, db: Session = Depends(get_db)):
     db.add(db_req)
     db.commit()
     db.refresh(db_req)
+
+    # 👇 Yahan add karo
+    create_notification(
+        db,
+        resource.farmer_id,
+        f"Your resource '{resource.crop_name}' ({resource.quantity_kg} kg) has been claimed by an NGO.",
+    )
+
     return db_req
 
 
@@ -404,6 +426,16 @@ def join_activity(activity_id: int, data: ActivityJoinRequest, db: Session = Dep
     db.add(join_req)
     db.commit()
     db.refresh(join_req)
+
+    # 👇 Yahan add karo
+    volunteer = db.query(User).filter(User.id == data.volunteer_id).first()
+    vol_name = volunteer.name if volunteer else f"User #{data.volunteer_id}"
+    create_notification(
+        db,
+        activity.created_by,
+        f"{vol_name} requested to join your activity '{activity.title}'.",
+    )
+
     return join_req
 
 
@@ -419,4 +451,48 @@ def update_activity_request_status(
     join_req.status = data.status
     db.commit()
     db.refresh(join_req)
+
+    # 👇 Yahan add karo
+    activity = db.query(Activity).filter(Activity.id == join_req.activity_id).first()
+    act_title = activity.title if activity else f"Activity #{join_req.activity_id}"
+
+    if data.status == "accepted" and activity:
+        farmer = db.query(User).filter(User.id == activity.created_by).first()
+        contact_info = f" Contact: {farmer.contact}" if farmer and farmer.contact else ""
+        msg = f"Your request to join '{act_title}' was accepted!{contact_info}"
+    else:
+        msg = f"Your request to join '{act_title}' was {data.status}."
+
+    create_notification(db, join_req.volunteer_id, msg)
+
     return join_req
+
+
+# -------------------- In-App Notifications --------------------
+@app.get("/notifications/{user_id}")
+def get_notifications(user_id: int, db: Session = Depends(get_db)):
+    return (
+        db.query(Notification)
+        .filter(Notification.user_id == user_id)
+        .order_by(Notification.id.desc())
+        .all()
+    )
+
+
+@app.put("/notifications/{notification_id}/read")
+def mark_notification_read(notification_id: int, db: Session = Depends(get_db)):
+    notif = db.query(Notification).filter(Notification.id == notification_id).first()
+    if not notif:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    notif.is_read = 1
+    db.commit()
+    return {"message": "Notification marked as read"}
+
+
+@app.put("/notifications/user/{user_id}/read-all")
+def mark_all_notifications_read(user_id: int, db: Session = Depends(get_db)):
+    db.query(Notification).filter(
+        Notification.user_id == user_id, Notification.is_read == 0
+    ).update({"is_read": 1})
+    db.commit()
+    return {"message": "All notifications marked as read"}
